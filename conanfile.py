@@ -1,5 +1,7 @@
+import os
+
 from conan import ConanFile
-from conan.tools.cmake import CMake, CMakeToolchain, CMakeDeps, cmake_layout
+from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
 from conan.tools.files import get
 
 
@@ -12,11 +14,11 @@ class LibevhtpConan(ConanFile):
     topics = ("http", "libevent", "triton")
     settings = "os", "compiler", "build_type", "arch"
     options = {
-        "shared":         [True, False],
+        "shared": [True, False],
         "enable_tracing": [True, False],
     }
     default_options = {
-        "shared":         False,
+        "shared": False,
         "enable_tracing": False,
     }
 
@@ -28,21 +30,74 @@ class LibevhtpConan(ConanFile):
         self.requires("libevent/2.1.12")
 
     def source(self):
-        get(self,
+        get(
+            self,
             f"https://github.com/mc-nv/libevhtp/archive/{self._commit}.tar.gz",
-            strip_root=True)
+            strip_root=True,
+        )
 
     def layout(self):
         cmake_layout(self, src_folder=".")
 
     def generate(self):
+        deps = CMakeDeps(self)
+        deps.generate()
+
         tc = CMakeToolchain(self)
         tc.variables["EVHTP_DISABLE_REGEX"] = True
         tc.variables["EVHTP_DISABLE_SSL"] = True
+        # third_party/CMakeLists.txt builds with this on; without it the
+        # contiguous-body path Triton's HTTP endpoint relies on is compiled out.
+        tc.variables["EVHTP_TRITON_ENABLE_HTTP_CONTIGUOUS"] = True
         tc.variables["EVHTP_TRITON_ENABLE_TRACING"] = self.options.enable_tracing
         tc.variables["BUILD_SHARED_LIBS"] = self.options.shared
+
+        # libevhtp ships cmake/FindLibEvent.cmake, which calls bare find_path()
+        # and find_library() with no hints, so it only searches CMAKE_PREFIX_PATH.
+        # Conan puts the generators folder there, not the package root, so the
+        # headers are invisible and the build dies on
+        # "event2/event.h: No such file or directory".
+        #
+        # The module also expects a monolithic `event` library, which the Conan
+        # package does not produce -- it ships event_core, event_extra and
+        # event_pthreads only. Leaving LIBEVENT_LIBRARY unset would put
+        # "LIBEVENT_LIBRARY-NOTFOUND" into LIBEVENT_LIBRARIES and break the link.
+        #
+        # Pre-seeding the cache variables the module would otherwise discover
+        # settles both. third_party avoided this by pointing CMAKE_PREFIX_PATH at
+        # its own libevent install tree, which did contain a monolithic library.
+        libevent = self.dependencies["libevent"].cpp_info
+        incdir = libevent.includedirs[0].replace("\\", "/")
+        libdir = libevent.libdirs[0].replace("\\", "/")
+
+        def _lib(stem):
+            for ext in (".a", ".so", ".dylib"):
+                candidate = os.path.join(libdir, f"lib{stem}{ext}")
+                if os.path.exists(candidate):
+                    return candidate.replace("\\", "/")
+            return ""
+
+        # CMakeLists.txt line 62 calls find_package(Libevent REQUIRED), which
+        # resolves to the Conan-generated config package rather than running
+        # FindLibEvent.cmake -- so the module's variables are never populated.
+        # Lines 63-64 then consume the *plural* LIBEVENT_LIBRARIES and
+        # LIBEVENT_INCLUDE_DIRS, which is what actually has to be set here. The
+        # singular forms are seeded too, in case the module does run.
+        _libs = [
+            lib
+            for lib in (_lib("event_core"), _lib("event_extra"), _lib("event_pthreads"))
+            if lib
+        ]
+
+        tc.cache_variables["LIBEVENT_INCLUDE_DIR"] = incdir
+        tc.cache_variables["LIBEVENT_INCLUDE_DIRS"] = incdir
+        # No monolithic library exists; event_core carries the core symbols.
+        tc.cache_variables["LIBEVENT_LIBRARY"] = _lib("event_core")
+        tc.cache_variables["LIBEVENT_CORE"] = _lib("event_core")
+        tc.cache_variables["LIBEVENT_EXTRA"] = _lib("event_extra")
+        tc.cache_variables["LIBEVENT_THREAD"] = _lib("event_pthreads")
+        tc.cache_variables["LIBEVENT_LIBRARIES"] = ";".join(_libs)
         tc.generate()
-        CMakeDeps(self).generate()
 
     def build(self):
         cmake = CMake(self)
