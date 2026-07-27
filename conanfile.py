@@ -15,16 +15,33 @@ class LibevhtpConan(ConanFile):
     settings = "os", "compiler", "build_type", "arch"
     options = {
         "shared": [True, False],
+        "fPIC": [True, False],
         "enable_tracing": [True, False],
     }
     default_options = {
         "shared": False,
+        "fPIC": True,
         "enable_tracing": False,
     }
 
-    # Pinned to the initial Triton-patched import commit.
+    # Without fPIC the static library cannot be linked into a shared object, and
+    # server/src/python/tritonfrontend builds exactly that -- a Python extension
+    # module -- so the link fails with "relocation R_X86_64_PC32 against symbol
+    # `stderr' can not be used when making a shared object". CMakeToolchain turns
+    # this option into CMAKE_POSITION_INDEPENDENT_CODE.
+    def config_options(self):
+        if self.settings.os == "Windows":
+            del self.options.fPIC
+
+    def configure(self):
+        if self.options.shared:
+            self.options.rm_safe("fPIC")
+
+    # Pinned to the commit that restores evhtp_request::chunk_count, which
+    # server/src/http_server.cc:319 increments. The previous pin predated that
+    # fix, so the package built cleanly and only failed in the consumer.
     # Update this SHA when a new tag is cut on mc-nv/libevhtp.
-    _commit = "2c38944f560e8145b2aa94668234aea2c019a4bb"
+    _commit = "d3f88fb002dde087b2bd2a342107a6880c8def15"
 
     def requirements(self):
         self.requires("libevent/2.1.12")
